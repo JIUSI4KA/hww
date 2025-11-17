@@ -1,0 +1,1932 @@
+import asyncio
+import gspread
+import datetime
+from aiogram import Bot, Dispatcher, types
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from google.oauth2.service_account import Credentials
+
+# =============================================================================
+# НАСТРОЙКИ БОТА обновление 17.11.25
+# =============================================================================
+API_TOKEN = 'ur_bot_token'
+SERVICE_ACCOUNT_FILE = 'ur_filejson'
+SPREADSHEET_ID = 'ur_id'
+
+bot = Bot(token=API_TOKEN)
+storage = MemoryStorage()
+dp = Dispatcher(storage=storage)
+
+# =============================================================================
+# СТРУКТУРА ДАННЫХ И КЭШ
+# =============================================================================
+cache = {"last_update": 0, "data": {}}
+user_consents = {}
+user_pages = {}  # user_id -> {category: current_page}
+user_navigation = {}  # user_id -> navigation_stack
+
+# Хранилище для связи отображаемых названий с исходными данными
+display_name_mapping = {}  # format: {display_name: original_data}
+
+
+# =============================================================================
+# СИСТЕМА НАВИГАЦИИ
+# =============================================================================
+class NavigationState:
+    MAIN_MENU = "main_menu"
+    CATEGORY = "category"
+    SUBCATEGORY = "subcategory"
+    PLACES_LIST = "places_list"
+    PAGINATED_PLACES = "paginated_places"
+    EVENTS = "events"
+    WEDDINGS = "weddings"
+    WEDDING_CATEGORIES = "wedding_categories"
+    WEDDING_SERVICES = "wedding_services"
+    ONLINE_STORES = "online_stores"
+    ONLINE_SUBCATEGORIES = "online_subcategories"
+    OTHER = "other"
+
+
+def get_user_navigation(user_id: int):
+    """Получает историю навигации пользователя"""
+    if user_id not in user_navigation:
+        user_navigation[user_id] = [{"state": NavigationState.MAIN_MENU, "data": {}}]
+    return user_navigation[user_id]
+
+
+def push_navigation_state(user_id: int, state: str, data: dict = None):
+    """Добавляет состояние в историю навигации"""
+    navigation_stack = get_user_navigation(user_id)
+    navigation_stack.append({"state": state, "data": data or {}})
+
+
+def pop_navigation_state(user_id: int):
+    """Удаляет и возвращает последнее состояние навигации"""
+    navigation_stack = get_user_navigation(user_id)
+    if len(navigation_stack) > 1:  # Не удаляем главное меню
+        return navigation_stack.pop()
+    return None
+
+
+def get_current_navigation_state(user_id: int):
+    """Получает текущее состояние навигации"""
+    navigation_stack = get_user_navigation(user_id)
+    return navigation_stack[-1] if navigation_stack else None
+
+
+def clear_navigation(user_id: int):
+    """Очищает историю навигации и устанавливает главное меню"""
+    user_navigation[user_id] = [{"state": NavigationState.MAIN_MENU, "data": {}}]
+
+
+# =============================================================================
+# ФУНКЦИЯ ДЛЯ ПРОВЕРКИ ДАТЫ СОБЫТИЯ - ИСПРАВЛЕННАЯ ВЕРСИЯ
+# =============================================================================
+def is_future_event(date_string: str) -> bool:
+    """Проверяет, является ли событие будущим или текущим"""
+    try:
+        if not date_string or date_string.strip() == '':
+            return True
+
+        date_string = date_string.strip()
+        if '-' in date_string:
+            normalized_date = date_string.replace(' - ', '-').replace(' -', '-').replace('- ', '-')
+            parts = normalized_date.split('-')
+            if len(parts) == 2:
+                end_date_str = parts[1].strip()
+            else:
+                end_date_str = date_string
+        else:
+            end_date_str = date_string
+
+        parts = end_date_str.split('.')
+        if len(parts) != 3:
+            return True
+
+        day, month, year = map(int, parts)
+        if year < 100:
+            year += 2000
+
+        event_date = datetime.datetime(year, month, day)
+        current_date = datetime.datetime.now()
+
+        return event_date.date() >= current_date.date()
+
+    except Exception as e:
+        print(f"❌ Ошибка парсинга даты '{date_string}': {e}")
+        return True
+
+
+# =============================================================================
+# СИСТЕМА ЯЗЫКОВ
+# =============================================================================
+class LanguageState(StatesGroup):
+    choosing_language = State()
+
+
+# Словари переводов
+TRANSLATIONS = {
+    "ru": {
+        "choose_language": "🌍 Выберите язык",
+        "change_language": "🌍 Сменить язык",
+        "welcome": "Добро пожаловать!",
+        "select_category": "Выберите категорию:",
+        "select_place": "Выберите заведение:",
+        "select_event": "Выберите мероприятие:",
+        "select_service": "Выберите услугу:",
+        "no_places": "В этой категории пока нет заведений",
+        "no_events": "На данный момент мероприятий в афише нет",
+        "no_weddings": "По вопросам организации свадеб и никахов свяжитесь с нами",
+        "place_not_found": "Заведение не найдено",
+        "main_menu": "Главное меню:",
+        "previous": "⬅️ Назад",
+        "next": "➡️ Вперед",
+        "home": "🏠 На главную",
+        "events": "🎭 Афиша",
+        "weddings": "💍 Свадьбы",
+        "other": "📦 Прочее",
+        "subscription_required": "📢 Для использования бота необходимо подписаться на наш канал",
+        "subscribe_button": "📢 Подписаться на канал",
+        "subscribed_button": "✅ Я подписался",
+        "thanks_subscription": "✅ Спасибо за подписку! Бот активирован.",
+        "not_subscribed": "❌ Вы еще не подписались на канал!",
+        "wedding_service_info": "💍 {category}\n🏢 {name}\n",
+        "wedding_description": "📝 {description}\n",
+        "wedding_services": "🎁 Услуги: {services}\n",
+        "wedding_contacts": "📞 {contacts}\n",
+        "select_wedding_service": "💍 Выберите свадебную услугу:",
+        "no_wedding_services": "💍 В этой категории свадебных услуг пока нет",
+        "metro_search_results": "🚇 Найдено по станции '{station}':\n\n",
+        "online_stores_select": "🛒 Выберите категорию онлайн-магазинов:",
+        "wedding_select_category": "💍 Выберите категорию свадебных услуг:",
+        "event_select": "🎭 Выберите мероприятие:",
+        "categories": {
+            "🍽️ Рестораны": "🍽️ Рестораны",
+            "🥗 Кафе": "🥗 Кафе",
+            "🍔 Фастфуд": "🍔 Фастфуд",
+            "🧭 Север": "🧭 Север",
+            "🧭 Восток": "🧭 Восток",
+            "🧭 Юг": "🧭 Юг",
+            "🧭 Запад": "🧭 Запад",
+            "🏙️ ЦАО": "🏙️ ЦАО",
+            "🍲 Бизнес-ланчи": "🍲 Бизнес-ланчи",
+            "🛒 Онлайн-магазины": "🛒 Онлайн-магазины",
+            "🏨 Отели": "🏨 Отели",
+            "🕌 Мечети": "🕌 Мечети",
+            "🎭 Афиша": "🎭 Афиша",
+            "💍 Свадьбы": "💍 Свадьбы"
+        },
+        "online_categories": {
+            "🛒 Онлайн-магазины": "🛒 Онлайн-магазины",
+            "🥦 Продукты питания": "🥦 Продукты питания",
+            "🩺 Здоровье": "🩺 Здоровье",
+            "🌿 Уход за телом": "🌿 Уход за телом",
+            "🧽 Эко-уборка": "🧽 Эко-уборка",
+            "🧥 Modest Fashion": "🧥 Modest Fashion",
+            "📚 Знания": "📚 Знания",
+        },
+        "wedding_categories": {
+            "🍽 Банкетные Залы": "🍽 Банкетные Залы",
+            "💄 Стилисты": "💄 Стилисты",
+            "🎤 Ведущий": "🎤 Ведущий",
+            "🎂 Торты": "🎂 Торты",
+            "📸 Фото/Видео": "📸 Фото/Видео"
+        }
+    },
+    "en": {
+        "choose_language": "🌍 Choose language",
+        "change_language": "🌍 Change language",
+        "welcome": "Welcome!",
+        "select_category": "Select category:",
+        "select_place": "Select establishment:",
+        "select_event": "Select event:",
+        "select_service": "Select service:",
+        "no_places": "No establishments in this category yet",
+        "no_events": "No events in the schedule at the moment",
+        "no_weddings": "For wedding and nikah organization questions, please contact us",
+        "place_not_found": "Establishment not found",
+        "main_menu": "Main menu:",
+        "previous": "⬅️ Back",
+        "next": "➡️ Next",
+        "home": "🏠 Home",
+        "events": "🎭 Events",
+        "weddings": "💍 Weddings",
+        "other": "📦 Other",
+        "subscription_required": "📢 To use the bot, you need to subscribe to our channel",
+        "subscribe_button": "📢 Subscribe to channel",
+        "subscribed_button": "✅ I subscribed",
+        "thanks_subscription": "✅ Thank you for subscribing! Bot activated.",
+        "not_subscribed": "❌ You haven't subscribed to the channel yet!",
+        "wedding_service_info": "💍 {category}\n🏢 {name}\n",
+        "wedding_description": "📝 {description}\n",
+        "wedding_services": "🎁 Services: {services}\n",
+        "wedding_contacts": "📞 {contacts}\n",
+        "select_wedding_service": "💍 Select wedding service:",
+        "no_wedding_services": "💍 No wedding services available in this category",
+        "metro_search_results": "🚇 Found by station '{station}':\n\n",
+        "online_stores_select": "🛒 Select online store category:",
+        "wedding_select_category": "💍 Select wedding service category:",
+        "event_select": "🎭 Select event:",
+        "categories": {
+            "🍽️ Рестораны": "🍽️ Restaurants",
+            "🥗 Кафе": "🥗 Cafe",
+            "🍔 Фастфуд": "🍔 Fast food",
+            "🧭 Север": "🧭 North",
+            "🧭 Восток": "🧭 East",
+            "🧭 Юг": "🧭 South",
+            "🧭 Запад": "🧭 West",
+            "🏙️ ЦАО": "🏙️ Central District",
+            "🍲 Бизнес-ланчи": "🍲 Business lunches",
+            "🛒 Онлайн-магазины": "🛒 Online stores",
+            "🏨 Отели": "🏨 Hotels",
+            "🕌 Мечети": "🕌 Mosques",
+            "🎭 Афиша": "🎭 Events",
+            "💍 Свадьбы": "💍 Weddings"
+        },
+        "online_categories": {
+            "🛒 Онлайн-магазины": "🛒 Online stores",
+            "🥦 Продукты питания": "🥦 Food products",
+            "🩺 Здоровье": "🩺 Health",
+            "🌿 Уход за телом": "🌿 Body Care",
+            "🧽 Эко-уборка": "🧽 Eco-cleaning",
+            "🧥 Modest Fashion": "🧥 Modest Fashion",
+            "📚 Знания": "📚 Knowledge",
+        },
+        "wedding_categories": {
+            "🍽 Банкетные Залы": "🍽 Banquet Halls",
+            "💄 Стилисты": "💄 Stylists",
+            "🎤 Ведущий": "🎤 Hosts",
+            "🎂 Торты": "🎂 Cakes",
+            "📸 Фото/Видео": "📸 Photo/Video"
+        }
+    },
+    "ar": {
+        "choose_language": "🌍 اختر اللغة",
+        "change_language": "🌍 تغيير اللغة",
+        "welcome": "أهلاً وسهلاً!",
+        "select_category": "اختر الفئة:",
+        "select_place": "اختر المنشأة:",
+        "select_event": "اختر الفعالية:",
+        "select_service": "اختر الخدمة:",
+        "no_places": "لا توجد منشآت في هذه الفئة بعد",
+        "no_events": "لا توجد فعاليات في الأفيش حالياً",
+        "no_weddings": "للاستفسار عن تنظيم حفلات الزفاف والنكاح يرجى التواصل معنا",
+        "place_not_found": "المنشأة غير موجودة",
+        "main_menu": "القائمة الرئيسية:",
+        "previous": "⬅️ رجوع",
+        "next": "➡️ التالي",
+        "home": "🏠 الرئيسية",
+        "events": "🎭 الأفيش",
+        "weddings": "💍 الزفاف",
+        "other": "📦 أخرى",
+        "subscription_required": "📢 لاستخدام البوت يجب الاشتراك في قناتنا",
+        "subscribe_button": "📢 اشترك في القناة",
+        "subscribed_button": "✅ لقد اشتركت",
+        "thanks_subscription": "✅ شكراً للاشتراك! تم تفعيل البوت.",
+        "not_subscribed": "❌ لم تشترك في القناة بعد!",
+        "wedding_service_info": "💍 {category}\n🏢 {name}\n",
+        "wedding_description": "📝 {description}\n",
+        "wedding_services": "🎁 الخدمات: {services}\n",
+        "wedding_contacts": "📞 {contacts}\n",
+        "select_wedding_service": "💍 اختر خدمة الزفاف:",
+        "no_wedding_services": "💍 لا توجد خدمات زفاف في هذه الفئة",
+        "metro_search_results": "🚇 تم العثور بناءً على محطة '{station}':\n\n",
+        "online_stores_select": "🛒 اختر فئة المتاجر الإلكترونية:",
+        "wedding_select_category": "💍 اختر فئة خدمات الزفاف:",
+        "event_select": "🎭 اختر الفعالية:",
+        "categories": {
+            "🍽️ Рестораны": "🍽️ مطاعم",
+            "🥗 Кафе": "🥗 مقاهي",
+            "🍔 Фастфуд": "🍔 وجبات سريعة",
+            "🧭 Север": "🧭 شمال",
+            "🧭 Восток": "🧭 شرق",
+            "🧭 Юг": "🧭 جنوب",
+            "🧭 Запад": "🧭 غرب",
+            "🏙️ ЦАО": "🏙️وسط",
+            "🍲 Бизнес-ланчи": "🍲 غداء العمل",
+            "🛒 Онлайн-магазины": "🛒 متاجر متصل",
+            "🏨 Отели": "🏨 فنادق",
+            "🕌 Мечети": "🕌 مساجد",
+            "🎭 Афиша": "🎭 الأفيش",
+            "💍 Свадьбы": "💍 الزواج"
+        },
+        "online_categories": {
+            "🛒 Онлайн-магазины": "🛒 إنترنت محلات",
+            "🥦 Продукты питания": "🥦 منتجات غذائية",
+            "🩺 Здоровье": "🩺 صحة",
+            "🌿 Уход за телом": "🌿 العناية بالجسم",
+            "🧽 Эко-уборка": "🧽 تنظيف صديق للبيئة",
+            "🧥 Modest Fashion": "🧥 الموضة الحديثة",
+            "📚 Знания": "📚 معرفة",
+        },
+        "wedding_categories": {
+            "🍽 Банкетные Залы": "🍽 قاعات الولائم",
+            "💄 Стилисты": "💄 مصممي الشعر",
+            "🎤 Ведущий": "🎤 مضيف",
+            "🎂 Торты": "🎂 كعكات",
+            "📸 Фото/Видео": "📸 تصوير فوتوغرافي/فيديو"
+        }
+    }
+}
+
+# Хранилище языков пользователей
+user_languages = {}
+
+# =============================================================================
+# ПРОВЕРКА ПОДПИСКИ НА КАНАЛ
+# =============================================================================
+CHANNEL_ID = "-1002383382138"
+
+
+async def check_subscription(user_id: int) -> bool:
+    """Проверяет, подписан ли пользователь на канал"""
+    try:
+        member = await bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
+        return member.status in ['member', 'administrator', 'creator']
+    except Exception as e:
+        print(f"❌ Ошибка проверки подписки: {e}")
+        return False
+
+
+# =============================================================================
+# ФУНКЦИЯ ДЛЯ ПРОВЕРКИ И ЗАПРОСА ПОДПИСКИ
+# =============================================================================
+async def require_subscription(message: types.Message) -> bool:
+    """Проверяет подписку и показывает сообщение с кнопкой проверки если не подписан"""
+    user_id = message.from_user.id
+    lang = user_languages.get(user_id, 'ru')
+
+    is_subscribed = await check_subscription(user_id)
+
+    if not is_subscribed:
+        subscribe_text = TRANSLATIONS[lang]["subscription_required"]
+        await message.answer(
+            f"{subscribe_text}:\n"
+            f"👉 {CHANNEL_ID}\n\n"
+            f"{TRANSLATIONS[lang]['subscribed_button']} ⬇️",
+            reply_markup=types.InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [types.InlineKeyboardButton(
+                        text=TRANSLATIONS[lang]["subscribe_button"],
+                        url=f"https://t.me/halalworldway")],
+                    [types.InlineKeyboardButton(
+                        text=TRANSLATIONS[lang]["subscribed_button"],
+                        callback_data="check_subscription")]
+                ]
+            )
+        )
+        return False
+    return True
+
+
+# =============================================================================
+# ГЛАВНОЕ МЕНЮ ДЛЯ РАЗНЫХ ЯЗЫКОВ
+# =============================================================================
+def get_main_menu(lang: str):
+    """Возвращает главное меню для выбранного языка"""
+    t = TRANSLATIONS[lang]["categories"]
+    menu = [
+        [t["🍽️ Рестораны"], t["🥗 Кафе"], t["🍔 Фастфуд"]],
+        [t["🧭 Север"], t["🧭 Восток"], t["🧭 Юг"]],
+        [t["🧭 Запад"], t["🏙️ ЦАО"], t["🍲 Бизнес-ланчи"]],
+        [t["🛒 Онлайн-магазины"], t["🏨 Отели"], t["🕌 Мечети"]],
+        [TRANSLATIONS[lang]["events"], TRANSLATIONS[lang]["weddings"]],
+        [TRANSLATIONS[lang]["change_language"]]
+    ]
+    return menu
+
+
+# =============================================================================
+# МЕНЮ ОНЛАЙН-МАГАЗИНОВ
+# =============================================================================
+def get_online_stores_menu(lang: str):
+    """Возвращает меню онлайн-магазинов для выбранного языка"""
+    t = TRANSLATIONS[lang]["online_categories"]
+    menu = [
+        [t["🥦 Продукты питания"], t["🩺 Здоровье"]],
+        [t["🌿 Уход за телом"], t["🧽 Эко-уборка"]],
+        [t["🧥 Modest Fashion"], t["📚 Знания"]],
+        [TRANSLATIONS[lang]["previous"]],
+        [TRANSLATIONS[lang]["home"]]
+    ]
+    return menu
+
+
+# =============================================================================
+# МЕНЮ СВАДЕБНЫХ УСЛУГ
+# =============================================================================
+def get_weddings_menu(lang: str):
+    """Возвращает меню свадебных услуг для выбранного языка"""
+    data = cache["data"]
+    wedding_categories = data.get("Свадьбы", {})
+
+    available_categories = []
+    for category_key in TRANSLATIONS["ru"]["wedding_categories"]:
+        for existing_category in wedding_categories.keys():
+            if category_key.lower() == existing_category.lower():
+                available_categories.append(TRANSLATIONS[lang]["wedding_categories"][category_key])
+                break
+
+    menu = []
+    if len(available_categories) >= 2:
+        for i in range(0, len(available_categories), 2):
+            row = available_categories[i:i + 2]
+            menu.append(row)
+    elif available_categories:
+        for category in available_categories:
+            menu.append([category])
+
+    menu.append([TRANSLATIONS[lang]["previous"]])
+    menu.append([TRANSLATIONS[lang]["home"]])
+
+    return menu
+
+
+# =============================================================================
+# ИНИЦИАЛИЗАЦИЯ GOOGLE SHEETS
+# =============================================================================
+try:
+    creds = Credentials.from_service_account_file(
+        SERVICE_ACCOUNT_FILE,
+        scopes=['https://www.googleapis.com/auth/spreadsheets']
+    )
+    gs_client = gspread.authorize(creds)
+    print("✅ Google Sheets подключен")
+except Exception as e:
+    print(f"❌ Ошибка подключения Google Sheets: {e}")
+    gs_client = None
+
+
+# =============================================================================
+# ФУНКЦИЯ ЛОГИРОВАНИЯ В АНАЛИТИКУ
+# =============================================================================
+async def log_user_action(user_id: int, username: str, action: str, details: str = ""):
+    """Логирование действий пользователя в Google Sheets"""
+    try:
+        if not gs_client:
+            return
+
+        sheet = gs_client.open_by_key(SPREADSHEET_ID)
+
+        try:
+            analytics_ws = sheet.worksheet("Аналитика")
+        except gspread.exceptions.WorksheetNotFound:
+            analytics_ws = sheet.add_worksheet(title="Аналитика", rows=1000, cols=5)
+            headers = ["Timestamp", "UserID", "Username", "Action", "Details"]
+            analytics_ws.append_row(headers)
+
+        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        username_display = f"@{username}" if username else "Без username"
+
+        new_row = [timestamp, user_id, username_display, action, details]
+        analytics_ws.append_row(new_row)
+        print(f"✅ Записано в аналитику: {user_id} - {action} - {details}")
+
+    except Exception as e:
+        print(f"❌ Ошибка логирования: {e}")
+
+
+# =============================================================================
+# ФУНКЦИЯ ДЛЯ АНАЛИЗА ДАННЫХ И ЗАПОЛНЕНИЯ ЛИСТА ПАТТЕРН
+# =============================================================================
+async def analyze_and_fill_pattern():
+    """Анализирует данные из Аналитики и заполняет лист Паттерн"""
+    try:
+        if not gs_client:
+            print("❌ Google Sheets не подключен")
+            return
+
+        sheet = gs_client.open_by_key(SPREADSHEET_ID)
+
+        try:
+            analytics_ws = sheet.worksheet("Аналитика")
+        except gspread.exceptions.WorksheetNotFound:
+            print("❌ Лист 'Аналитика' не найден")
+            return
+
+        analytics_data = analytics_ws.get_all_records()
+        print(f"📊 Загружено записей из Аналитики: {len(analytics_data)}")
+
+        if not analytics_data:
+            print("ℹ️ В Аналитике нет данных")
+            return
+
+        try:
+            pattern_ws = sheet.worksheet("Паттерн")
+        except gspread.exceptions.WorksheetNotFound:
+            print("📝 Создаем новый лист 'Паттерн'")
+            pattern_ws = sheet.add_worksheet(title="Паттерн", rows=1000, cols=4)
+            headers = ["UserID", "UserName", "Количество подписок", "Коммент"]
+            pattern_ws.append_row(headers)
+
+        admin_ids = ["7398784990", "7002996076", "831956723", "95660530"]
+        user_stats = {}
+
+        for row in analytics_data:
+            user_id = str(row.get('UserID', '')).strip()
+            username = str(row.get('Username', '')).strip()
+            action = str(row.get('Action', '')).strip()
+
+            if not user_id or user_id == 'UserID':
+                continue
+
+            if action.lower() in ['subscription', 'подписка']:
+                if user_id not in user_stats:
+                    user_stats[user_id] = {
+                        'username': username,
+                        'subscription_count': 0,
+                        'is_admin': user_id in admin_ids
+                    }
+                user_stats[user_id]['subscription_count'] += 1
+            elif user_id not in user_stats:
+                user_stats[user_id] = {
+                    'username': username,
+                    'subscription_count': 0,
+                    'is_admin': user_id in admin_ids
+                }
+
+        print(f"📊 Найдено уникальных пользователей: {len(user_stats)}")
+
+        data_to_write = []
+        for user_id, stats in user_stats.items():
+            comment = "АДМИНЫ" if stats['is_admin'] else ""
+            data_to_write.append([
+                user_id,
+                stats['username'],
+                stats['subscription_count'],
+                comment
+            ])
+
+        if pattern_ws.row_count > 1:
+            pattern_ws.delete_rows(2, pattern_ws.row_count)
+            print("🧹 Очищены старые данные в листе Паттерн")
+
+        if data_to_write:
+            pattern_ws.append_rows(data_to_write)
+            print(f"✅ Записано {len(data_to_write)} пользователей в лист Паттерн")
+
+            admin_count = sum(1 for stats in user_stats.values() if stats['is_admin'])
+            total_subscriptions = sum(stats['subscription_count'] for stats in user_stats.values())
+            print(f"📈 Статистика: Админы - {admin_count}, Всего подписок - {total_subscriptions}")
+
+    except Exception as e:
+        print(f"❌ Ошибка при анализе данных: {e}")
+
+
+# =============================================================================
+# ФОНТОВАЯ ЗАДАЧА ДЛЯ АВТОМАТИЧЕСКОГО АНАЛИЗА
+# =============================================================================
+async def auto_analyze():
+    """Фоновая задача для автоматического анализа данных"""
+    while True:
+        await asyncio.sleep(43200)
+        print("🔄 Автоматический анализ данных...")
+        await analyze_and_fill_pattern()
+
+
+# =============================================================================
+# ЗАГРУЗКА ДАННЫХ ИЗ GOOGLE SHEETS
+# =============================================================================
+async def load_data_from_sheets():
+    """Загрузка данных из Google Sheets"""
+    if not gs_client:
+        return {}
+
+    try:
+        sheet = gs_client.open_by_key(SPREADSHEET_ID)
+        data = {
+            "Заведения": {},
+            "Афиша": [],
+            "Свадьбы": {}
+        }
+
+        # Загрузка заведений
+        try:
+            ws = sheet.worksheet("Заведения")
+            records = ws.get_all_records()
+
+            for row in records:
+                category = row.get('Категория', '').strip().lower()
+                name_ru = row.get('Название', '').strip()
+                name_en = row.get('Англ Название', '').strip()
+                url = row.get('Ссылка', '').strip()
+                district = row.get('Район', '').strip().lower()
+                metro = row.get('Метро', '').strip().lower()
+                metro_en = row.get('Англ Метро', '').strip().lower()
+
+                if category and name_ru:
+                    category_normalized = {
+                        'рестораны': '🍽️ Рестораны',
+                        'кафе': '🥗 Кафе',
+                        'фастфуд': '🍔 Фастфуд',
+                        'онлайн-магазины': '🛒 Онлайн-магазины',
+                        'продукты питания': '🥦 Продукты питания',
+                        'здоровье': '🩺 Здоровье',
+                        'уход за телом': '🌿 Уход за телом',
+                        'красота': '🌿 Уход за телом',
+                        'знания': '📚 Знания',
+                        'modest fashion': '🧥 Modest Fashion',
+                        'эко-уборка': '🧽 Эко-уборка',
+                        'бытовая химия': '🧽 Эко-уборка',
+                        'завтраки': '🍲 Бизнес-ланчи',
+                        'бизнес-ланчи': '🍲 Бизнес-ланчи',
+                        'отели': '🏨 Отели',
+                        'мечети': '🕌 Мечети',
+                        'другие магазины': '📦 Прочее',
+                        'прочее': '📦 Прочее'
+                    }.get(category, category)
+
+                    if not url.startswith(('http://', 'https://')) and url and url.lower() not in ['нет ссылки',
+                                                                                                   'ее нет', 'ссылка']:
+                        url = 'https://' + url
+                    elif url.lower() in ['нет ссылки', 'ее нет', 'ссылка']:
+                        url = f"ℹ️ Информация о {name_ru}"
+
+                    if category_normalized not in data["Заведения"]:
+                        data["Заведения"][category_normalized] = []
+                    data["Заведения"][category_normalized].append((name_ru, name_en, url, metro, metro_en))
+
+                    district_normalized = {
+                        'север': '🧭 Север',
+                        'восток': '🧭 Восток',
+                        'юг': '🧭 Юг',
+                        'запад': '🧭 Запад',
+                        'цао': '🏙️ ЦАО'
+                    }.get(district, district)
+
+                    if district_normalized in ["🧭 Север", "🧭 Восток", "🧭 Юг", "🧭 Запад", "🏙️ ЦАО"]:
+                        food_categories = ['🍽️ Рестораны', '🥗 Кафе', '🍔 Фастфуд', '🍲 Бизнес-ланчи']
+                        if category_normalized in food_categories:
+                            if district_normalized not in data["Заведения"]:
+                                data["Заведения"][district_normalized] = []
+                            data["Заведения"][district_normalized].append((name_ru, name_en, url, metro, metro_en))
+
+        except Exception as e:
+            print(f"❌ Ошибка загрузки заведений: {e}")
+
+        directions = ["🧭 Север", "🧭 Восток", "🧭 Юг", "🧭 Запад", "🏙️ ЦАО"]
+        for direction in directions:
+            if direction in data["Заведения"]:
+                seen_names = set()
+                unique_places = []
+                for name_ru, name_en, url, metro, metro_en in data["Заведения"][direction]:
+                    if name_ru not in seen_names:
+                        seen_names.add(name_ru)
+                        unique_places.append((name_ru, name_en, url, metro, metro_en))
+                data["Заведения"][direction] = unique_places
+
+        # Загрузка афиши
+        try:
+            ws_afisha = sheet.worksheet("Афиша")
+            afisha_data = ws_afisha.get_all_records()
+            print(f"📊 Загружено мероприятий из Афиши: {len(afisha_data)}")
+
+            for event in afisha_data:
+                if event.get('Название'):
+                    event_date = event.get('Дата', '').strip()
+                    if event_date and not is_future_event(event_date):
+                        print(f"⏰ Пропущено прошедшее мероприятие: {event['Название']} - {event_date}")
+                        continue
+
+                    event_data = {
+                        'Название': event.get('Название', '').strip(),
+                        'Англ_Название': event.get('Англ Название', '').strip(),
+                        'Дата': event_date,
+                        'Место': event.get('Место', '').strip(),
+                        'Ссылка': event.get('Ссылка', '').strip(),
+                        'Описание': event.get('Описание', '').strip()
+                    }
+
+                    data["Афиша"].append(event_data)
+                    print(f"✅ Добавлено актуальное мероприятие: {event_data['Название']}")
+
+        except Exception as e:
+            print(f"❌ Ошибка загрузки Афиши: {e}")
+
+        # Загрузка свадеб
+        try:
+            ws_weddings = sheet.worksheet("Свадьбы")
+            wedding_data = ws_weddings.get_all_records()
+            print(f"📊 Загружено услуг из Свадеб: {len(wedding_data)}")
+
+            for wedding in wedding_data:
+                if wedding.get('Название'):
+                    category = wedding.get('Категория', '').strip()
+                    if not category:
+                        category = '💍 Другие услуги'
+
+                    category_normalized = {
+                        'банкетные залы': '🍽 Банкетные Залы',
+                        'стилисты': '💄 Стилисты',
+                        'ведущий': '🎤 Ведущий',
+                        'торты': '🎂 Торты',
+                        'фото/видео': '📸 Фото/Видео',
+                        'фото видеосъемка': '📸 Фото/Видео',
+                        'фотосъемка': '📸 Фото/Видео',
+                        'видеосъемка': '📸 Фото/Видео'
+                    }.get(category.lower(), f"💍 {category}")
+
+                    wedding_data_item = {
+                        'Категория': category_normalized,
+                        'Название': wedding.get('Название', '').strip(),
+                        'Англ_название': wedding.get('Англ Название', '').strip(),
+                        'Контакты': wedding.get('Контакты', '').strip(),
+                        'Описание': wedding.get('Описание', '').strip(),
+                        'Ссылка': wedding.get('Ссылка', '').strip(),
+                        'Услуги': wedding.get('Услуги', '').strip()
+                    }
+
+                    if category_normalized not in data["Свадьбы"]:
+                        data["Свадьбы"][category_normalized] = []
+                    data["Свадьбы"][category_normalized].append(wedding_data_item)
+                    print(f"✅ Добавлена услуга: {wedding_data_item['Категория']} - {wedding_data_item['Название']}")
+
+        except Exception as e:
+            print(f"❌ Ошибка загрузки Свадеб: {e}")
+
+        print(
+            f"✅ Данные обновлены. Заведения: {len(data['Заведения'])} категорий, Афиша: {len(data['Афиша'])} мероприятий, Свадьбы: {len(data['Свадьбы'])} категорий")
+        return data
+
+    except Exception as e:
+        print(f"❌ Ошибка загрузки: {e}")
+        return cache.get("data", {})
+
+
+# =============================================================================
+# ФОНОВОЕ ОБНОВЛЕНИЕ ДАННЫХ
+# =============================================================================
+async def background_update():
+    """Фоновая задача: обновляет данные из таблицы каждые 5 минут"""
+    while True:
+        if gs_client:
+            new_data = await load_data_from_sheets()
+            if new_data:
+                cache["data"] = new_data
+                cache["last_update"] = asyncio.get_event_loop().time()
+        await asyncio.sleep(300)
+
+
+# =============================================================================
+# СОЗДАНИЕ КЛАВИАТУРЫ
+# =============================================================================
+def create_keyboard(buttons, row_width=3):
+    """Универсальная функция создания клавиатуры Telegram"""
+    keyboard = []
+    if isinstance(buttons[0], list):
+        for row in buttons:
+            keyboard_row = [types.KeyboardButton(text=btn) for btn in row]
+            keyboard.append(keyboard_row)
+    else:
+        for i in range(0, len(buttons), row_width):
+            row = [types.KeyboardButton(text=btn) for btn in buttons[i:i + row_width]]
+            keyboard.append(row)
+    return types.ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
+
+
+def create_pagination_keyboard(buttons, current_page, total_pages, lang):
+    """Создает клавиатуру с пагинацией"""
+    t = TRANSLATIONS[lang]
+    keyboard = []
+
+    for i in range(0, len(buttons), 2):
+        row = buttons[i:i + 2]
+        keyboard.append([types.KeyboardButton(text=btn) for btn in row])
+
+    pagination_row = []
+    if current_page > 0:
+        pagination_row.append(types.KeyboardButton(text=t["previous"]))
+    if current_page < total_pages - 1:
+        pagination_row.append(types.KeyboardButton(text=t["next"]))
+
+    if pagination_row:
+        keyboard.append(pagination_row)
+
+    keyboard.append([types.KeyboardButton(text=t["home"])])
+
+    return types.ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
+
+
+# =============================================================================
+# ПОКАЗ ПРИВЕТСТВЕННЫХ СООБЩЕНИЙ
+# =============================================================================
+async def show_welcome_messages(message: types.Message, lang: str):
+    """Показывает и закрепляет приветственные сообщения"""
+    try:
+        welcome_text = """❤️ Поддержать канал: https://www.donationalerts.com/r/halalworldway
+
+Уважаемые пользователи!
+Мы постоянно обновляем базу данных.
+Чтобы предложить новую локации (ресторан, кафе, магазин и т.д.) для нашего бота, отправьте на halalworldway@gmail.com 
+-Полное название заведения;
+-Точный адрес;
+-Ссылку на соцсети/сайт (при наличии).
+Также организаторы могут присылать афишы халяльных мероприятий — это поможет нам делиться актуальными событиями с нашей аудиторией!
+Информация должна быть общедоступной.
+Благодарим вас за участие в развитии проекта!
+Команда Halal World Way!"""
+
+        welcome_msg = await message.answer(welcome_text)
+        await bot.pin_chat_message(message.chat.id, welcome_msg.message_id)
+
+    except Exception as e:
+        print(f"⚠️ Не удалось закрепить сообщение: {e}")
+
+
+# =============================================================================
+# ПОКАЗ ГЛАВНОГО МЕНЮ
+# =============================================================================
+async def show_main_menu(message: types.Message, lang: str):
+    """Показывает главное меню пользователю"""
+    clear_navigation(message.from_user.id)
+    t = TRANSLATIONS[lang]
+    await message.answer(
+        t["select_category"],
+        reply_markup=create_keyboard(get_main_menu(lang))
+    )
+
+
+# =============================================================================
+# КОМАНДА /START С ВЫБОРОМ ЯЗЫКА
+# =============================================================================
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message, state: FSMContext):
+    """Обработчик команды /start с выбором языка"""
+    await state.set_state(LanguageState.choosing_language)
+    await message.answer(
+        TRANSLATIONS["ru"]["choose_language"],
+        reply_markup=create_keyboard(["🇷🇺 Русский", "🇺🇸 English", "🇸🇦 العربية"])
+    )
+
+
+# =============================================================================
+# ОБРАБОТЧИК ВЫБОРА ЯЗЫКА
+# =============================================================================
+@dp.message(LanguageState.choosing_language)
+async def process_language_selection(message: types.Message, state: FSMContext):
+    """Обрабатывает выбор языка пользователем"""
+    user_id = message.from_user.id
+    username = message.from_user.username
+
+    lang_map = {
+        "🇷🇺 русский": "ru",
+        "русский": "ru",
+        "🇺🇸 english": "en",
+        "english": "en",
+        "🇸🇦 العربية": "ar",
+        "арабский": "ar"
+    }
+
+    selected_lang = lang_map.get(message.text.lower(), "ru")
+    user_languages[user_id] = selected_lang
+    await state.clear()
+
+    await log_user_action(user_id, username, "language_selected", selected_lang)
+
+    is_subscribed = await check_subscription(user_id)
+
+    if not is_subscribed:
+        t = TRANSLATIONS[selected_lang]
+        await message.answer(
+            f"{t['subscription_required']}:\n"
+            f"👉 {CHANNEL_ID}\n\n"
+            f"{t['subscribed_button']} ⬇️",
+            reply_markup=types.InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [types.InlineKeyboardButton(
+                        text=t["subscribe_button"],
+                        url=f"https://t.me/halalworldway")],
+                    [types.InlineKeyboardButton(
+                        text=t["subscribed_button"],
+                        callback_data="check_subscription")]
+                ]
+            )
+        )
+        return
+
+    user_consents[user_id] = True
+    await log_user_action(user_id, username, "start", f"Бот запущен на языке: {selected_lang}")
+    await show_welcome_messages(message, selected_lang)
+    await show_main_menu(message, selected_lang)
+
+
+# =============================================================================
+# ОБРАБОТЧИК КНОПКИ СМЕНЫ ЯЗЫКА
+# =============================================================================
+@dp.message(lambda msg: any(msg.text == t["change_language"] for t in TRANSLATIONS.values()))
+async def handle_change_language(message: types.Message, state: FSMContext):
+    """Обрабатывает нажатие кнопки смены языка"""
+    await state.set_state(LanguageState.choosing_language)
+    user_id = message.from_user.id
+    current_lang = user_languages.get(user_id, 'ru')
+
+    await message.answer(
+        TRANSLATIONS[current_lang]["choose_language"],
+        reply_markup=create_keyboard(["🇷🇺 Русский", "🇺🇸 English", "🇸🇦 العربية"])
+    )
+
+
+# =============================================================================
+# ОБРАБОТЧИК ПРОВЕРКИ ПОДПИСКИ
+# =============================================================================
+@dp.callback_query(lambda c: c.data == "check_subscription")
+async def check_subscription_callback(callback: types.CallbackQuery):
+    """Проверяет подписку после нажатия кнопки"""
+    user_id = callback.from_user.id
+    username = callback.from_user.username
+    lang = user_languages.get(user_id, 'ru')
+
+    is_subscribed = await check_subscription(user_id)
+
+    if is_subscribed:
+        user_consents[user_id] = True
+        t = TRANSLATIONS[lang]
+        await callback.message.edit_text(
+            t["thanks_subscription"],
+            reply_markup=None
+        )
+        await log_user_action(user_id, username, "subscription", "Пользователь подписался на канал")
+        await show_welcome_messages(callback.message, lang)
+        await show_main_menu(callback.message, lang)
+    else:
+        t = TRANSLATIONS[lang]
+        await callback.answer(t["not_subscribed"], show_alert=True)
+
+
+# =============================================================================
+# ОБРАБОТЧИКИ КАТЕГОРИЙ
+# =============================================================================
+def get_all_category_buttons():
+    """Возвращает все возможные кнопки категорий на всех языках"""
+    all_buttons = []
+    for lang_code in TRANSLATIONS:
+        for category_key in TRANSLATIONS["ru"]["categories"]:
+            button_text = TRANSLATIONS[lang_code]["categories"].get(category_key)
+            if button_text and button_text not in all_buttons:
+                all_buttons.append(button_text)
+        special_buttons = [
+            TRANSLATIONS[lang_code]["events"],
+            TRANSLATIONS[lang_code]["weddings"],
+            TRANSLATIONS[lang_code]["change_language"]
+        ]
+        for button in special_buttons:
+            if button not in all_buttons:
+                all_buttons.append(button)
+    return all_buttons
+
+
+@dp.message(lambda msg: msg.text in get_all_category_buttons())
+async def handle_category(message: types.Message):
+    """Обрабатывает нажатия на кнопки категорий"""
+    if not await require_subscription(message):
+        return
+
+    user_id = message.from_user.id
+    username = message.from_user.username
+    lang = user_languages.get(user_id, 'ru')
+
+    print(f"🔍 Пользователь нажал: {message.text}")
+
+    if message.text == TRANSLATIONS[lang]["events"]:
+        await handle_afisha(message)
+        return
+    elif message.text == TRANSLATIONS[lang]["weddings"]:
+        await handle_weddings(message)
+        return
+    elif message.text == TRANSLATIONS[lang]["change_language"]:
+        await handle_change_language(message)
+        return
+
+    if message.text == TRANSLATIONS[lang]["categories"]["🛒 Онлайн-магазины"]:
+        await handle_online_stores(message)
+        return
+
+    russian_category = None
+    for ru_cat, translated_cat in TRANSLATIONS["ru"]["categories"].items():
+        for lang_code in TRANSLATIONS:
+            if message.text == TRANSLATIONS[lang_code]["categories"].get(ru_cat):
+                russian_category = ru_cat
+                break
+        if russian_category:
+            break
+
+    if not russian_category:
+        await message.answer(TRANSLATIONS[lang]["place_not_found"])
+        return
+
+    await log_user_action(user_id, username, "category_click", f"{russian_category} - {lang}")
+
+    data = cache["data"]
+
+    found_category = None
+    for cat in data.get("Заведения", {}).keys():
+        if russian_category.lower() == cat.lower():
+            found_category = cat
+            break
+
+    if found_category and data["Заведения"][found_category]:
+        places = data["Заведения"][found_category]
+
+        if lang != "ru":
+            place_names = []
+            for name_ru, name_en, url, metro, metro_en in places:
+                display_name = name_en if name_en else name_ru
+                place_names.append(display_name)
+        else:
+            place_names = [name_ru for name_ru, name_en, url, metro, metro_en in places]
+
+        # Сохраняем состояние навигации
+        push_navigation_state(user_id, NavigationState.CATEGORY, {"category": found_category})
+
+        if len(place_names) >= 8:
+            user_pages[user_id] = {found_category: 0}
+            await show_paginated_places(message, found_category, 0, lang)
+        else:
+            buttons = place_names + [TRANSLATIONS[lang]["previous"]]
+            t = TRANSLATIONS[lang]
+            await message.answer(
+                f"📍 {TRANSLATIONS[lang]['categories'].get(found_category, found_category)}\n{t['select_place']}",
+                reply_markup=create_keyboard([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
+            )
+    else:
+        t = TRANSLATIONS[lang]
+        await message.answer(
+            f"🏢 {t['no_places']}",
+            reply_markup=create_keyboard(get_main_menu(lang))
+        )
+
+
+async def show_paginated_places(message: types.Message, category: str, page: int, lang: str):
+    """Показывает заведения с пагинацией"""
+    user_id = message.from_user.id
+    data = cache["data"]
+
+    # Проверяем существование категории
+    if category not in data.get("Заведения", {}):
+        await show_main_menu(message, lang)
+        return
+
+    places = data["Заведения"][category]
+
+    if lang != "ru":
+        place_names = []
+        for name_ru, name_en, url, metro, metro_en in places:
+            display_name = name_en if name_en else name_ru
+            place_names.append(display_name)
+    else:
+        place_names = [name_ru for name_ru, name_en, url, metro, metro_en in places]
+
+    items_per_page = 8
+    start_idx = page * items_per_page
+    end_idx = start_idx + items_per_page
+    page_places = place_names[start_idx:end_idx]
+
+    total_pages = (len(place_names) + items_per_page - 1) // items_per_page
+
+    # Обновляем состояние навигации
+    push_navigation_state(user_id, NavigationState.PAGINATED_PLACES, {"category": category})
+
+    t = TRANSLATIONS[lang]
+
+    keyboard = []
+
+    # Добавляем кнопки заведений
+    for i in range(0, len(page_places), 2):
+        row = page_places[i:i + 2]
+        keyboard.append([types.KeyboardButton(text=btn) for btn in row])
+
+    # Добавляем пагинацию
+    pagination_row = []
+    if page > 0:
+        pagination_row.append(types.KeyboardButton(text=t["previous"]))
+    if page < total_pages - 1:
+        pagination_row.append(types.KeyboardButton(text=t["next"]))
+
+    if pagination_row:
+        keyboard.append(pagination_row)
+
+    keyboard.append([types.KeyboardButton(text=t["home"])])
+
+    reply_markup = types.ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
+
+    await message.answer(
+        f"📍 {t['categories'].get(category, category)}\n"
+        f"{t['select_place']} (Страница {page + 1}/{total_pages})",
+        reply_markup=reply_markup
+    )
+
+
+# =============================================================================
+# ОБРАБОТЧИК ПАГИНАЦИИ - ИСПРАВЛЕННАЯ ВЕРСИЯ
+# =============================================================================
+@dp.message(lambda msg: any(msg.text == t["next"] for t in TRANSLATIONS.values()))
+async def handle_pagination_next(message: types.Message):
+    """Обрабатывает кнопку 'Вперед' в пагинации"""
+    if not await require_subscription(message):
+        return
+
+    user_id = message.from_user.id
+    lang = user_languages.get(user_id, 'ru')
+
+    # Проверяем, находимся ли мы в режиме пагинации
+    current_state = get_current_navigation_state(user_id)
+    if not current_state or current_state["state"] != NavigationState.PAGINATED_PLACES:
+        # Если не в пагинации, ищем категорию в истории навигации
+        category = None
+        for state in reversed(get_user_navigation(user_id)):
+            if state["state"] in [NavigationState.CATEGORY, NavigationState.SUBCATEGORY]:
+                category = state["data"].get("category")
+                break
+
+        if not category:
+            await show_main_menu(message, lang)
+            return
+
+        # Устанавливаем состояние пагинации
+        push_navigation_state(user_id, NavigationState.PAGINATED_PLACES, {"category": category})
+
+    # Получаем категорию из текущего состояния
+    category = current_state["data"].get("category")
+    if not category:
+        await show_main_menu(message, lang)
+        return
+
+    # Инициализируем пагинацию если нужно
+    if user_id not in user_pages:
+        user_pages[user_id] = {}
+    if category not in user_pages[user_id]:
+        user_pages[user_id][category] = 0
+
+    current_page = user_pages[user_id][category]
+    data = cache["data"]
+
+    # Проверяем существование категории
+    if category not in data.get("Заведения", {}):
+        await show_main_menu(message, lang)
+        return
+
+    places = data["Заведения"][category]
+
+    if lang != "ru":
+        place_names = []
+        for name_ru, name_en, url, metro, metro_en in places:
+            display_name = name_en if name_en else name_ru
+            place_names.append(display_name)
+    else:
+        place_names = [name_ru for name_ru, name_en, url, metro, metro_en in places]
+
+    items_per_page = 8
+    total_pages = (len(place_names) + items_per_page - 1) // items_per_page
+
+    # Проверяем, можно ли перейти на следующую страницу
+    if current_page >= total_pages - 1:
+        # Если это последняя страница, остаемся на ней
+        await show_paginated_places(message, category, current_page, lang)
+        return
+
+    new_page = current_page + 1
+    user_pages[user_id][category] = new_page
+    await show_paginated_places(message, category, new_page, lang)
+
+
+# =============================================================================
+# ОБРАБОТЧИК КНОПКИ "НАЗАД"
+# =============================================================================
+@dp.message(lambda msg: any(msg.text == t["previous"] for t in TRANSLATIONS.values()))
+async def handle_back_button(message: types.Message):
+    """Обрабатывает кнопку 'Назад' - возврат к предыдущему состоянию"""
+    if not await require_subscription(message):
+        return
+
+    user_id = message.from_user.id
+    lang = user_languages.get(user_id, 'ru')
+
+    # Получаем текущее состояние
+    current_state = get_current_navigation_state(user_id)
+    if not current_state:
+        await show_main_menu(message, lang)
+        return
+
+    # Проверяем, находимся ли мы в режиме пагинации
+    if current_state["state"] == NavigationState.PAGINATED_PLACES:
+        category = current_state["data"].get("category")
+        if category and user_id in user_pages and category in user_pages[user_id]:
+            current_page = user_pages[user_id][category]
+            if current_page > 0:
+                # Переход на предыдущую страницу
+                user_pages[user_id][category] = current_page - 1
+                await show_paginated_places(message, category, current_page - 1, lang)
+                return
+            else:
+                # Если это первая страница, возвращаемся к списку заведений без пагинации
+                pop_navigation_state(user_id)  # Удаляем состояние пагинации
+                # Остаемся в состоянии категории
+                await handle_category_selection(message, category, lang)
+                return
+
+        # Если нет категории или пагинации, возвращаемся к главному меню
+        pop_navigation_state(user_id)
+        await show_main_menu(message, lang)
+        return
+
+    # Для всех остальных случаев - возврат к предыдущему состоянию
+    previous_state = pop_navigation_state(user_id)
+    if not previous_state:
+        await show_main_menu(message, lang)
+        return
+
+    current_state = get_current_navigation_state(user_id)
+
+    if current_state["state"] == NavigationState.MAIN_MENU:
+        await show_main_menu(message, lang)
+    elif current_state["state"] == NavigationState.WEDDINGS:
+        await handle_weddings(message)
+    elif current_state["state"] == NavigationState.ONLINE_STORES:
+        await handle_online_stores(message)
+    elif current_state["state"] == NavigationState.EVENTS:
+        await handle_afisha(message)
+    elif current_state["state"] == NavigationState.CATEGORY:
+        category = current_state["data"].get("category")
+        if category:
+            await handle_category_selection(message, category, lang)
+    else:
+        await show_main_menu(message, lang)
+
+
+async def handle_category_selection(message: types.Message, category: str, lang: str):
+    """Обрабатывает выбор категории (вспомогательная функция для навигации)"""
+    user_id = message.from_user.id
+    data = cache["data"]
+
+    if category not in data.get("Заведения", {}):
+        await show_main_menu(message, lang)
+        return
+
+    places = data["Заведения"][category]
+
+    if lang != "ru":
+        place_names = []
+        for name_ru, name_en, url, metro, metro_en in places:
+            display_name = name_en if name_en else name_ru
+            place_names.append(display_name)
+    else:
+        place_names = [name_ru for name_ru, name_en, url, metro, metro_en in places]
+
+    # Сохраняем состояние навигации
+    push_navigation_state(user_id, NavigationState.CATEGORY, {"category": category})
+
+    if len(place_names) >= 8:
+        user_pages[user_id] = {category: 0}
+        await show_paginated_places(message, category, 0, lang)
+    else:
+        buttons = place_names + [TRANSLATIONS[lang]["previous"]]
+        t = TRANSLATIONS[lang]
+        await message.answer(
+            f"📍 {TRANSLATIONS[lang]['categories'].get(category, category)}\n{t['select_place']}",
+            reply_markup=create_keyboard([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
+        )
+
+
+# =============================================================================
+# ОБРАБОТЧИК ОНЛАЙН-МАГАЗИНОВ
+# =============================================================================
+async def handle_online_stores(message: types.Message):
+    """Показывает подкатегории онлайн-магазинов"""
+    if not await require_subscription(message):
+        return
+
+    user_id = message.from_user.id
+    username = message.from_user.username
+    lang = user_languages.get(user_id, 'ru')
+
+    await log_user_action(user_id, username, "online_stores_click", f"Подкатегории онлайн-магазинов - {lang}")
+
+    # Сохраняем состояние навигации
+    push_navigation_state(user_id, NavigationState.ONLINE_STORES)
+
+    t = TRANSLATIONS[lang]
+    await message.answer(
+        t["online_stores_select"],
+        reply_markup=create_keyboard(get_online_stores_menu(lang))
+    )
+
+
+# =============================================================================
+# ОБРАБОТЧИК СВАДЕБНЫХ УСЛУГ
+# =============================================================================
+async def handle_weddings(message: types.Message):
+    """Показывает категории свадебных услуг"""
+    if not await require_subscription(message):
+        return
+
+    user_id = message.from_user.id
+    username = message.from_user.username
+    lang = user_languages.get(user_id, 'ru')
+
+    data = cache["data"]
+    wedding_categories = data.get("Свадьбы", {})
+
+    print(f"🔍 Категории свадебных услуг в данных: {list(wedding_categories.keys())}")
+
+    if wedding_categories:
+        await log_user_action(user_id, username, "weddings_click", f"Категории свадеб - {lang}")
+
+        # Сохраняем состояние навигации
+        push_navigation_state(user_id, NavigationState.WEDDINGS)
+
+        t = TRANSLATIONS[lang]
+        await message.answer(
+            t["wedding_select_category"],
+            reply_markup=create_keyboard(get_weddings_menu(lang))
+        )
+    else:
+        print("⚠️ В данных нет категорий свадеб")
+        t = TRANSLATIONS[lang]
+        await message.answer(
+            t["no_weddings"],
+            reply_markup=create_keyboard(get_main_menu(lang))
+        )
+
+
+# =============================================================================
+# ОБРАБОТЧИК ПОДКАТЕГОРИЙ ОНЛАЙН-МАГАЗИНОВ
+# =============================================================================
+def get_all_online_category_buttons():
+    """Возвращает все возможные кнопки подкатегорий онлайн-магазинов"""
+    all_buttons = []
+    for lang_code in TRANSLATIONS:
+        for category_key in TRANSLATIONS["ru"]["online_categories"]:
+            button_text = TRANSLATIONS[lang_code]["online_categories"].get(category_key)
+            if button_text and button_text not in all_buttons:
+                all_buttons.append(button_text)
+    return all_buttons
+
+
+@dp.message(lambda msg: msg.text in get_all_online_category_buttons())
+async def handle_online_subcategory(message: types.Message):
+    """Обрабатывает нажатия на подкатегории онлайн-магазинов"""
+    if not await require_subscription(message):
+        return
+
+    user_id = message.from_user.id
+    username = message.from_user.username
+    lang = user_languages.get(user_id, 'ru')
+
+    print(f"🔍 Пользователь нажал подкатегорию: {message.text}")
+
+    russian_subcategory = None
+    for ru_cat, translated_cat in TRANSLATIONS["ru"]["online_categories"].items():
+        for lang_code in TRANSLATIONS:
+            if message.text == TRANSLATIONS[lang_code]["online_categories"].get(ru_cat):
+                russian_subcategory = ru_cat
+                break
+        if russian_subcategory:
+            break
+
+    if not russian_subcategory:
+        await message.answer(TRANSLATIONS[lang]["place_not_found"])
+        return
+
+    await log_user_action(user_id, username, "online_subcategory_click", f"{russian_subcategory} - {lang}")
+
+    data = cache["data"]
+
+    found_subcategory = None
+    for cat in data.get("Заведения", {}).keys():
+        if russian_subcategory.lower() == cat.lower():
+            found_subcategory = cat
+            break
+
+    if found_subcategory and data["Заведения"][found_subcategory]:
+        places = data["Заведения"][found_subcategory]
+
+        if lang != "ru":
+            place_names = []
+            for name_ru, name_en, url, metro, metro_en in places:
+                display_name = name_en if name_en else name_ru
+                place_names.append(display_name)
+        else:
+            place_names = [name_ru for name_ru, name_en, url, metro, metro_en in places]
+
+        # Сохраняем состояние навигации
+        push_navigation_state(user_id, NavigationState.SUBCATEGORY, {"category": found_subcategory})
+
+        if len(place_names) >= 8:
+            user_pages[user_id] = {found_subcategory: 0}
+            await show_paginated_places(message, found_subcategory, 0, lang)
+        else:
+            buttons = place_names + [TRANSLATIONS[lang]["previous"]]
+            t = TRANSLATIONS[lang]
+            await message.answer(
+                f"🛒 {TRANSLATIONS[lang]['online_categories'].get(found_subcategory, found_subcategory)}\n{t['select_place']}",
+                reply_markup=create_keyboard([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
+            )
+    else:
+        t = TRANSLATIONS[lang]
+        await message.answer(
+            f"🏪 {t['no_places']}",
+            reply_markup=create_keyboard(get_online_stores_menu(lang))
+        )
+
+
+# =============================================================================
+# ОБРАБОТЧИК ПОДКАТЕГОРИЙ СВАДЕБНЫХ УСЛУГ
+# =============================================================================
+def get_all_wedding_category_buttons():
+    """Возвращает кнопки категорий свадебных услуг"""
+    all_buttons = []
+    data = cache["data"]
+    wedding_categories = data.get("Свадьбы", {})
+
+    for lang_code in TRANSLATIONS:
+        for category_key in TRANSLATIONS["ru"]["wedding_categories"]:
+            category_exists = False
+            for existing_category in wedding_categories.keys():
+                if category_key.lower() == existing_category.lower():
+                    category_exists = True
+                    break
+
+            if category_exists:
+                button_text = TRANSLATIONS[lang_code]["wedding_categories"].get(category_key)
+                if button_text and button_text not in all_buttons:
+                    all_buttons.append(button_text)
+
+    return all_buttons
+
+
+@dp.message(lambda msg: msg.text in get_all_wedding_category_buttons())
+async def handle_wedding_subcategory(message: types.Message):
+    """Обрабатывает нажатия на категории свадебных услуг"""
+    if not await require_subscription(message):
+        return
+
+    user_id = message.from_user.id
+    username = message.from_user.username
+    lang = user_languages.get(user_id, 'ru')
+
+    print(f"🔍 Пользователь нажал свадебную категорию: {message.text}")
+
+    russian_category = None
+    for ru_cat, translated_cat in TRANSLATIONS["ru"]["wedding_categories"].items():
+        for lang_code in TRANSLATIONS:
+            if message.text == TRANSLATIONS[lang_code]["wedding_categories"].get(ru_cat):
+                russian_category = ru_cat
+                break
+        if russian_category:
+            break
+
+    if not russian_category:
+        await message.answer(TRANSLATIONS[lang]["place_not_found"])
+        return
+
+    await log_user_action(user_id, username, "wedding_category_click", f"{russian_category} - {lang}")
+
+    data = cache["data"]
+    wedding_categories = data.get("Свадьбы", {})
+
+    found_category = None
+    for cat in wedding_categories.keys():
+        if russian_category.lower() == cat.lower():
+            found_category = cat
+            break
+
+    print(f"🔍 Найдена категория в Свадьбах: {found_category}")
+
+    if found_category and wedding_categories[found_category]:
+        services = wedding_categories[found_category]
+        print(f"🔍 Найдено услуг в категории {found_category}: {len(services)}")
+
+        for key in list(display_name_mapping.keys()):
+            if key.startswith('wedding_'):
+                del display_name_mapping[key]
+
+        service_buttons = []
+        for service in services:
+            print(f"🔍 Обработка услуги: {service['Название']}")
+
+            if lang != "ru":
+                service_name = service.get('Англ_название', '') or service['Название']
+            else:
+                service_name = service['Название']
+
+            if not service_name:
+                continue
+
+            original_display_name = service_name
+            if len(service_name) > 30:
+                service_name = service_name[:27] + "..."
+
+            display_name_mapping[f'wedding_{service_name}'] = {
+                'original_name': service['Название'],
+                'service_data': service
+            }
+
+            service_buttons.append(service_name)
+            print(f"   ✅ Добавлена кнопка: '{service_name}'")
+
+        print(f"🔍 MAPPING для свадебных услуг (язык: {lang}):")
+        for key, value in display_name_mapping.items():
+            if key.startswith('wedding_'):
+                print(f"   {key} -> {value['original_name']}")
+
+        if service_buttons:
+            # Сохраняем состояние навигации
+            push_navigation_state(user_id, NavigationState.WEDDING_SERVICES, {"category": found_category})
+
+            t = TRANSLATIONS[lang]
+            category_display = TRANSLATIONS[lang]["wedding_categories"].get(found_category, found_category)
+            await message.answer(
+                f"💍 {category_display}\n{t['select_wedding_service']}:",
+                reply_markup=create_keyboard(service_buttons + [t["previous"]], 1)
+            )
+        else:
+            t = TRANSLATIONS[lang]
+            await message.answer(
+                f"💍 {t['no_wedding_services']}",
+                reply_markup=create_keyboard(get_weddings_menu(lang))
+            )
+    else:
+        t = TRANSLATIONS[lang]
+        await message.answer(
+            f"💍 {t['no_wedding_services']}",
+            reply_markup=create_keyboard(get_weddings_menu(lang))
+        )
+
+
+# =============================================================================
+# ОБРАБОТЧИК СВАДЕБНЫХ УСЛУГ ПО НАЗВАНИЮ
+# =============================================================================
+def get_all_wedding_service_buttons():
+    """Возвращает все кнопки свадебных услуг из mapping"""
+    all_buttons = []
+    for key in display_name_mapping.keys():
+        if key.startswith('wedding_'):
+            display_name = key.replace('wedding_', '')
+            if display_name not in all_buttons:
+                all_buttons.append(display_name)
+    return all_buttons
+
+
+@dp.message(lambda msg: msg.text in get_all_wedding_service_buttons())
+async def handle_wedding_service_click(message: types.Message):
+    """Обрабатывает нажатия на кнопки свадебных услуг"""
+    if not await require_subscription(message):
+        return
+
+    user_id = message.from_user.id
+    username = message.from_user.username
+    lang = user_languages.get(user_id, 'ru')
+
+    print(f"🔍 Пользователь нажал свадебную услугу: {message.text}")
+
+    wedding_key = f'wedding_{message.text}'
+    if wedding_key in display_name_mapping:
+        mapping_data = display_name_mapping[wedding_key]
+        service = mapping_data['service_data']
+
+        print(f"✅ Найдена услуга через mapping: {service['Название']}")
+
+        if lang != "ru":
+            display_name = service.get('Англ_название', '') or service['Название']
+            display_description = service.get('Описание', '')
+        else:
+            display_name = service['Название']
+            display_description = service.get('Описание', '')
+
+        category_display = TRANSLATIONS[lang]["wedding_categories"].get(service['Категория'], service['Категория'])
+
+        t = TRANSLATIONS[lang]
+        text = t["wedding_service_info"].format(category=category_display, name=display_name)
+
+        if display_description:
+            text += t["wedding_description"].format(description=display_description)
+        if service.get('Услуги'):
+            text += t["wedding_services"].format(services=service['Услуги'])
+        if service.get('Контакты'):
+            text += t["wedding_contacts"].format(contacts=service['Контакты'])
+        if service.get('Ссылка') and service['Ссылка'].strip() and service['Ссылка'].lower() not in ['нет',
+                                                                                                     'нет ссылки',
+                                                                                                     'ссылка']:
+            text += f"🔗 {service['Ссылка']}\n"
+
+        await message.answer(text, reply_markup=create_keyboard([t["previous"]]))
+        await log_user_action(user_id, username, "wedding_service_click",
+                              f"{service['Название']} - {service['Категория']}")
+    else:
+        t = TRANSLATIONS[lang]
+        await message.answer(t["place_not_found"], reply_markup=create_keyboard(get_main_menu(lang)))
+
+
+# =============================================================================
+# ОБРАБОТЧИК РЕСТОРАНОВ И ЗАВЕДЕНИЙ
+# =============================================================================
+def get_all_place_buttons():
+    """Возвращает все кнопки заведений из всех категорий"""
+    all_buttons = []
+    data = cache["data"]
+
+    for category_name, places in data.get("Заведения", {}).items():
+        for name_ru, name_en, url, metro, metro_en in places:
+            for lang_code in TRANSLATIONS:
+                if lang_code != "ru" and name_en:
+                    all_buttons.append(name_en)
+                all_buttons.append(name_ru)
+
+    return list(set(all_buttons))
+
+
+@dp.message(lambda msg: msg.text in get_all_place_buttons())
+async def handle_place_click(message: types.Message):
+    """Обрабатывает нажатия на кнопки заведений"""
+    if not await require_subscription(message):
+        return
+
+    user_id = message.from_user.id
+    username = message.from_user.username
+    lang = user_languages.get(user_id, 'ru')
+
+    print(f"🔍 Пользователь нажал заведение: {message.text}")
+
+    data = cache["data"]
+
+    for category_name, places in data.get("Заведения", {}).items():
+        for name_ru, name_en, url, metro, metro_en in places:
+            if message.text == name_ru or message.text == name_en:
+                if lang != "ru" and name_en:
+                    display_name = name_en
+                else:
+                    display_name = name_ru
+
+                if lang != "ru" and metro_en:
+                    display_metro = metro_en
+                else:
+                    display_metro = metro
+
+                metro_info = f"\n🚇 Метро: {display_metro}" if display_metro else ""
+
+                await message.answer(f"📍 {display_name}{metro_info}\n🔗 {url}")
+                await log_user_action(user_id, username, "place_click", f"{name_ru} - {category_name}")
+                return
+
+    t = TRANSLATIONS[lang]
+    await message.answer(t["place_not_found"], reply_markup=create_keyboard(get_main_menu(lang)))
+
+
+# =============================================================================
+# ОБРАБОТЧИК МЕРОПРИЯТИЙ
+# =============================================================================
+def get_all_event_buttons():
+    """Возвращает все кнопки мероприятий из mapping"""
+    all_buttons = []
+    for key in display_name_mapping.keys():
+        if key.startswith('event_'):
+            display_name = key.replace('event_', '')
+            if display_name not in all_buttons:
+                all_buttons.append(display_name)
+    return all_buttons
+
+
+@dp.message(lambda msg: msg.text in get_all_event_buttons())
+async def handle_event_click(message: types.Message):
+    """Обрабатывает нажатия на кнопки мероприятий"""
+    if not await require_subscription(message):
+        return
+
+    user_id = message.from_user.id
+    username = message.from_user.username
+    lang = user_languages.get(user_id, 'ru')
+
+    print(f"🔍 Пользователь нажал мероприятие: {message.text}")
+
+    event_key = f'event_{message.text}'
+    if event_key in display_name_mapping:
+        mapping_data = display_name_mapping[event_key]
+        event = mapping_data['event_data']
+
+        if lang != "ru":
+            display_name = event.get('Англ_Название', '') or event['Название']
+        else:
+            display_name = event['Название']
+
+        text = f"🎭 {display_name}\n"
+        if event.get('Дата'):
+            text += f"📅 {event['Дата']}\n"
+        if event.get('Место'):
+            text += f"📍 {event['Место']}\n"
+        if event.get('Описание'):
+            text += f"📝 {event['Описание']}\n"
+        if event.get('Ссылка') and event['Ссылка'].strip() and event['Ссылка'].lower() not in ['нет', 'нет ссылки',
+                                                                                               'ссылка']:
+            text += f"🔗 {event['Ссылка']}\n"
+
+        await message.answer(text, reply_markup=create_keyboard([TRANSLATIONS[lang]["previous"]]))
+        await log_user_action(user_id, username, "event_click", f"{event['Название']}")
+    else:
+        t = TRANSLATIONS[lang]
+        await message.answer(t["place_not_found"], reply_markup=create_keyboard(get_main_menu(lang)))
+
+
+# =============================================================================
+# ОБРАБОТЧИК АФИШИ
+# =============================================================================
+async def handle_afisha(message: types.Message):
+    """Показывает афишу мероприятий"""
+    if not await require_subscription(message):
+        return
+
+    user_id = message.from_user.id
+    lang = user_languages.get(user_id, 'ru')
+
+    data = cache["data"]
+    events = data.get("Афиша", [])
+
+    print(f"🔍 Поиск мероприятий в Афише: найдено {len(events)}")
+
+    for key in list(display_name_mapping.keys()):
+        if key.startswith('event_'):
+            del display_name_mapping[key]
+
+    if events:
+        # Сохраняем состояние навигации
+        push_navigation_state(user_id, NavigationState.EVENTS)
+
+        event_buttons = []
+        for event in events:
+            if lang != "ru":
+                display_name = event.get('Англ_Название', '') or event['Название']
+            else:
+                display_name = event['Название']
+
+            if not display_name or display_name.strip() == '':
+                continue
+
+            original_display_name = display_name
+            if len(display_name) > 30:
+                display_name = display_name[:27] + "..."
+
+            display_name_mapping[f'event_{display_name}'] = {
+                'original_name': event['Название'],
+                'event_data': event
+            }
+
+            event_buttons.append(display_name)
+
+        if event_buttons:
+            print(f"✅ Создано кнопок мероприятий: {len(event_buttons)}")
+            event_buttons.append(TRANSLATIONS[lang]["previous"])
+            t = TRANSLATIONS[lang]
+            await message.answer(
+                f"🎭 {t['event_select']}:",
+                reply_markup=create_keyboard(event_buttons, 1)
+            )
+            return
+
+    t = TRANSLATIONS[lang]
+    await message.answer(
+        t["no_events"],
+        reply_markup=create_keyboard(get_main_menu(lang))
+    )
+
+
+# =============================================================================
+# ОБРАБОТЧИК КНОПКИ "НА ГЛАВНУЮ"
+# =============================================================================
+@dp.message(lambda msg: any(msg.text == t["home"] for t in TRANSLATIONS.values()))
+async def handle_home(message: types.Message):
+    """Возврат в главное меню"""
+    if not await require_subscription(message):
+        return
+
+    user_id = message.from_user.id
+    lang = user_languages.get(user_id, 'ru')
+    await show_main_menu(message, lang)
+
+
+# =============================================================================
+# УНИВЕРСАЛЬНЫЙ ОБРАБОТЧИК (для поиска по метро)
+# =============================================================================
+@dp.message()
+async def handle_other_messages(message: types.Message):
+    """Обрабатывает все остальные сообщения (поиск по метро и т.д.)"""
+    if not await require_subscription(message):
+        return
+
+    user_id = message.from_user.id
+    username = message.from_user.username
+    lang = user_languages.get(user_id, 'ru')
+
+    data = cache["data"]
+
+    user_input_lower = message.text.lower()
+    metro_found = False
+    found_places = []
+    seen_names = set()
+
+    print(f"🔍 Поиск по метро: '{user_input_lower}'")
+
+    priority_categories = ['🍽️ Рестораны', '🥗 Кафе', '🍔 Фастфуд', '🍲 Бизнес-ланчи']
+
+    for category_name in priority_categories:
+        if category_name in data.get("Заведения", {}):
+            places = data["Заведения"][category_name]
+            for name_ru, name_en, url, metro, metro_en in places:
+                if (metro or metro_en) and name_ru not in seen_names:
+                    metro_stations = []
+
+                    if lang == "ru" and metro:
+                        metro_stations.extend([station.strip().lower() for station in metro.split(',')])
+                    elif lang != "ru" and metro_en:
+                        metro_stations.extend([station.strip().lower() for station in metro_en.split(',')])
+                    elif lang != "ru" and metro:
+                        metro_stations.extend([station.strip().lower() for station in metro.split(',')])
+
+                    for station in metro_stations:
+                        if user_input_lower == station:
+                            if lang != "ru" and name_en:
+                                display_name = name_en
+                            else:
+                                display_name = name_ru
+
+                            if lang != "ru" and metro_en:
+                                display_metro = metro_en
+                            else:
+                                display_metro = metro
+
+                            found_places.append((display_name, display_metro, url, category_name))
+                            seen_names.add(name_ru)
+                            metro_found = True
+                            break
+
+    for category_name, places in data.get("Заведения", {}).items():
+        if category_name not in priority_categories:
+            for name_ru, name_en, url, metro, metro_en in places:
+                if (metro or metro_en) and name_ru not in seen_names:
+                    metro_stations = []
+
+                    if lang == "ru" and metro:
+                        metro_stations.extend([station.strip().lower() for station in metro.split(',')])
+                    elif lang != "ru" and metro_en:
+                        metro_stations.extend([station.strip().lower() for station in metro_en.split(',')])
+                    elif lang != "ru" and metro:
+                        metro_stations.extend([station.strip().lower() for station in metro.split(',')])
+
+                    for station in metro_stations:
+                        if user_input_lower == station:
+                            if lang != "ru" and name_en:
+                                display_name = name_en
+                            else:
+                                display_name = name_ru
+
+                            if lang != "ru" and metro_en:
+                                display_metro = metro_en
+                            else:
+                                display_metro = metro
+
+                            found_places.append((display_name, display_metro, url, category_name))
+                            seen_names.add(name_ru)
+                            metro_found = True
+                            break
+
+    if metro_found:
+        t = TRANSLATIONS[lang]
+        response = t["metro_search_results"].format(station=message.text)
+
+        for display_name, display_metro, url, category in found_places:
+            metro_info = f" | 🚇 {display_metro}" if display_metro else ""
+            response += f"📍 {display_name}{metro_info}\n🔗 {url}\n\n"
+
+        await message.answer(response, reply_markup=create_keyboard(get_main_menu(lang)))
+        await log_user_action(user_id, username, "metro_search", f"Найдено {len(found_places)} заведений")
+        return
+
+    t = TRANSLATIONS[lang]
+    await message.answer(t["place_not_found"], reply_markup=create_keyboard(get_main_menu(lang)))
+
+
+# =============================================================================
+# ЗАПУСК БОТА
+# =============================================================================
+async def main():
+    """Основная функция запуска бота"""
+    if gs_client:
+        print("🔄 Загрузка начальных данных из Google Sheets...")
+        initial_data = await load_data_from_sheets()
+        if initial_data:
+            cache["data"] = initial_data
+            cache["last_update"] = asyncio.get_event_loop().time()
+            print("✅ Начальные данные загружены успешно!")
+
+        print("🔄 Запуск первоначального анализа данных...")
+        await analyze_and_fill_pattern()
+
+    asyncio.create_task(background_update())
+    asyncio.create_task(auto_analyze())
+    print("✅ Бот запущен с мультиязычной поддержкой, рабочим поиском мероприятий и аналитикой!")
+    await dp.start_polling(bot)
+
+
+if __name__ == '__main__':
+    print("🚀 Запуск улучшенного бота...")
+    asyncio.run(main())
